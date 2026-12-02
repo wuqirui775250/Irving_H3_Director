@@ -87,7 +87,10 @@ def namespace(root):
         s=pattern.sub(lambda m:mapping[m.group(0)],s)
         s=route_pat.sub(lambda m:'/irving_h3'+m.group(0),s)
         if p.suffix in ('.js','.mjs'):
-            s=re.sub(r'(app\.registerExtension\(\s*\{\s*name\s*:\s*)(["\'])([^"\']+)\2',lambda m:m[1]+m[2]+'irving.'+m[3]+m[2],s)
+            # Include optional-chain calls (ng_layout.js). A shared extension name
+            # throws during module evaluation when upstream is installed too,
+            # preventing dependent Studio modules and onConfigure from loading.
+            s=re.sub(r'(registerExtension(?:\?\.)?\(\s*\{\s*name\s*:\s*)(["\'])([^"\']+)\2',lambda m:m[1]+m[2]+'irving.'+m[3]+m[2],s)
             s=s.replace('"NGContext"','"Irving_NGContext"').replace("'NGContext'","'Irving_NGContext'")
         s=s.replace('"minimax_h3_preview"','"irving_minimax_h3_preview"').replace("'minimax_h3_preview'","'irving_minimax_h3_preview'")
         s=s.replace('"MiniMax H3/NG"','"Irving H3 Director"')
@@ -96,6 +99,11 @@ def namespace(root):
         p.write_text(s,encoding='utf-8')
     # Restore by name even when native widget order differs from the saved array.
     editor = root/'js/ng/h3s_node.js'
+    replace_once(editor, '  const widgets = node.widgets || [];', '  const widgets = (node.widgets || []).filter(w => w.name !== "h3_director" && w.serialize !== false);')
+    replace_once(editor, '  const missing = Array.isArray(saved) ? widgets.length - saved.length : 0;', '''  // The old Studio saved an empty trailing DOM value; newer frontends omit it.
+  // Neither representation means that a backend parameter was inserted.
+  if (Array.isArray(saved) && saved.at(-1) === "") saved = saved.slice(0, -1);
+  const missing = Array.isArray(saved) ? widgets.length - saved.length : 0;''')
     replace_once(editor, '    repairInsertedWidgets(node, args[0]?.widgets_values, args[0]?.widgets_values_named);\n    repairLaterWidgets(node);', '''    const named = args[0]?.widgets_values_named;
     if (named && typeof named === "object" && Object.hasOwn(named, "shots")) {
       for (const widget of node.widgets || []) {
@@ -110,13 +118,10 @@ def namespace(root):
   const w = Object.fromEntries((node.widgets || []).map(x => [x.name, x]));
   const validOutput = ["video", "images"].includes(w.output?.value);
   const validEnd = typeof w.control_end?.value === "number" && Number.isFinite(w.control_end.value);
-  if (!validOutput || !validEnd) {
-    const output = ["video", "images"].includes(w.models?.value) ? w.models.value : "video";
-    const defaults = {prompt_override:"", resume:false, resume_delete_done:true, control_strength:1,
-      control_start:0, control_end:1, models:"", output, spectrum:false};
-    for (const [key,value] of Object.entries(defaults)) if (w[key]) w[key].value=value;
-    console.warn("[Irving_H3_Director] Repaired invalid legacy widget tail");
-  }
+  // Repair individual invalid fields only. A valid images selection or custom
+  // control_end must survive even if another legacy field is invalid.
+  if (!validOutput && w.output) w.output.value = "video";
+  if (!validEnd && w.control_end) w.control_end.value = 1;
 }
 
 function attach(node) {''')
