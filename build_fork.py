@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build a namespaced fork from the pinned unmodified upstream source."""
-import argparse, ast, json, re, shutil
+import argparse, ast, json, re, shutil, subprocess
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PREFIX = 'Irving_'
@@ -74,13 +74,15 @@ def namespace(root):
     known={'NGH3Director','NGContextConnector','NGContextImage','NGProjectRender','NGGuide','NGAIProvider','NGStoryboard'}
     if not known <= ids: raise RuntimeError('Missing upstream node ids: '+str(known-ids))
     mapping={k:PREFIX+k for k in ids|types}
+    mapping['NGDirectorStudio'] = PREFIX+'NGDirectorStudio'
     pattern=re.compile(r'(?<![A-Za-z0-9_])(?:'+'|'.join(map(re.escape,sorted(mapping,key=len,reverse=True)))+r')(?![A-Za-z0-9_])')
     route_paths=set(re.findall(r'\.routes\.(?:get|post|put|delete|patch|head|options)\(\s*["\'](/[^"\']+)["\']',py))
     route_paths.update(re.findall(r'\broutes\.(?:get|post|put|delete|patch|head|options)\(\s*["\'](/[^"\']+)["\']',py))
     if '/ng/plan' not in route_paths: raise RuntimeError('Expected preview route missing')
     if any(not r.startswith(('/ng/','/minimax')) for r in route_paths):
         raise RuntimeError('Unexpected route namespace; inspect before installing: '+str(route_paths))
-    route_pat=re.compile(r'(?<![\w/])/(?:ng/|minimax(?=[_/]))')
+    # Only rewrite absolute API literals, never ./ng/ or ../ng/ module imports.
+    route_pat=re.compile(r'(?<=["\x27`])/(?:ng/|minimax(?=[_/]))')
     for p,s in texts.items():
         s=pattern.sub(lambda m:mapping[m.group(0)],s)
         s=route_pat.sub(lambda m:'/irving_h3'+m.group(0),s)
@@ -92,6 +94,48 @@ def namespace(root):
         s=s.replace('h3-director-resume','irving-h3-director-resume')
         if p.suffix=='.py': ast.parse(s,filename=str(p))
         p.write_text(s,encoding='utf-8')
+    # Restore by name even when native widget order differs from the saved array.
+    editor = root/'js/ng/h3s_node.js'
+    replace_once(editor, '    repairInsertedWidgets(node, args[0]?.widgets_values, args[0]?.widgets_values_named);\n    repairLaterWidgets(node);', '''    const named = args[0]?.widgets_values_named;
+    if (named && typeof named === "object" && Object.hasOwn(named, "shots")) {
+      for (const widget of node.widgets || []) {
+        if (widget.name !== "h3_director" && Object.hasOwn(named, widget.name)) widget.value = named[widget.name];
+      }
+    } else {
+      repairInsertedWidgets(node, args[0]?.widgets_values, named);
+    }
+    repairLaterWidgets(node);
+    repairIrvingTail(node);''')
+    replace_once(editor, 'function attach(node) {', '''function repairIrvingTail(node) {
+  const w = Object.fromEntries((node.widgets || []).map(x => [x.name, x]));
+  const validOutput = ["video", "images"].includes(w.output?.value);
+  const validEnd = typeof w.control_end?.value === "number" && Number.isFinite(w.control_end.value);
+  if (!validOutput || !validEnd) {
+    const output = ["video", "images"].includes(w.models?.value) ? w.models.value : "video";
+    const defaults = {prompt_override:"", resume:false, resume_delete_done:true, control_strength:1,
+      control_start:0, control_end:1, models:"", output, spectrum:false};
+    for (const [key,value] of Object.entries(defaults)) if (w[key]) w[key].value=value;
+    console.warn("[Irving_H3_Director] Repaired invalid legacy widget tail");
+  }
+}
+
+function attach(node) {''')
+    replace_once(editor, '  nodeCreated(node) { if (["Irving_NGH3Director", "Irving_NGDirectorStudio"].includes(node.comfyClass)) attach(node); },', '''  nodeCreated(node) {
+    if (!["Irving_NGH3Director", "Irving_NGDirectorStudio"].includes(node.comfyClass || node.type)) return;
+    try { attach(node); }
+    catch (error) { console.error("[Irving_H3_Director] Studio initialization failed", error); }
+  },''')
+    # A top-level module ensures the nested Studio entry is loaded even on frontends
+    # that discover only root JS files. ES modules deduplicate the same URL.
+    (root/'js/irving_studio_entry.js').write_text('import "./ng/h3s_node.js";\n', encoding='utf-8')
+    # Fail before deployment on broken relative imports or invalid JS syntax.
+    for module in (root/'js').rglob('*.js'):
+        source = module.read_text(encoding='utf-8')
+        for target in re.findall(r'(?:from\s+|import\s*)["\x27](\.[^"\x27]+)["\x27]', source):
+            if target.startswith(('./ng/', '../ng/', './h3', './ng_')) and not (module.parent/target).is_file():
+                raise RuntimeError(f'{module}: missing import {target}')
+        if shutil.which('node'):
+            subprocess.run(['node', '--input-type=module', '--check'], input=source, text=True, check=True, capture_output=True)
     for p in root.joinpath('ng/nodes').glob('*.py'):
         s=p.read_text(encoding='utf-8')
         s=re.sub(r'(display_name\s*=\s*")((?:H3|NG) [^"\n]+)(")',lambda m:m[1]+'Irving '+m[2]+m[3],s)
