@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Build a namespaced fork from the pinned unmodified upstream source."""
+import argparse, ast, json, re, shutil
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+PREFIX = 'Irving_'
+REV = '90325669a6f447855b75a4da2a6b01e127b62e31'
+
+def replace_once(p, old, new):
+    s = p.read_text(encoding='utf-8')
+    if s.count(old) != 1:
+        raise RuntimeError(f'{p.name}: expected exactly one patch anchor {old[:90]!r}, got {s.count(old)}')
+    p.write_text(s.replace(old,new,1),encoding='utf-8')
+
+def patch(root):
+    core=root/'ng/core'; adapters=root/'ng/adapters'; js=root/'js/ng'
+    replace_once(core/'shot_document.py', '        metadata(record, path)\n', '''        fields.read_choice(record, "transition", path, ("inherit", "none", "video", "video_audio"), "inherit")
+        metadata(record, path)
+''')
+    p=core/'chunks.py'
+    replace_once(p, '    continuation_id: str = ""\n    SCHEMA_VERSION = 1', '    continuation_id: str = ""\n    transition: str = ""  # per-part override; empty follows the project\n    SCHEMA_VERSION = 1')
+    replace_once(p, '"continuation_id": self.continuation_id}', '"continuation_id": self.continuation_id, "transition": self.transition}')
+    replace_once(p, 'continuation_id=fields.read_str(data, "continuation_id", path, ""))', 'continuation_id=fields.read_str(data, "continuation_id", path, ""),\n                   transition=fields.read_choice(data, "transition", path, ("", *CONTINUITY_MODES), ""))')
+    replace_once(p, '    @property\n    def total_frames(self):', '''    def continuity_for(self, chunk):
+        return replace(self.continuity, mode=chunk.transition) if chunk.transition else self.continuity
+
+    @property
+    def total_frames(self):''')
+    shutil.copy2(HERE/'mixed_plan.py',core/'mixed_plan.py')
+    p=core/'project.py'
+    replace_once(p, '    plan = plan_chunks(total, chunk_frames, continuity, shots, cuts, joins, longest)', '''    records = read_document(context.shots_text) or []
+    transitions = {r["id"]: r.get("transition", "inherit") for r in records}
+    explicit = any(v != "inherit" for v in transitions.values())
+    if explicit or ("[render_by_shot]" in context.idea and records):
+        if cuts or joins or planned_places:
+            raise ValueError("Irving per-shot transitions cannot be combined with extra first/keyframe, place or continuation edges.")
+        if explicit and decide_mode(context) != "ref2va":
+            raise ValueError("Irving per-shot transitions currently require Ref2VA mode.")
+        from .mixed_plan import locked_plan
+        plan = locked_plan(total, continuity, shots, longest, transitions)
+    else:
+        plan = plan_chunks(total, chunk_frames, continuity, shots, cuts, joins, longest)''')
+    replace_once(p, 'compiled = tuple(compile_chunk(context, chunk, continuity) for chunk in plan.chunks)', 'compiled = tuple(compile_chunk(context, chunk, plan.continuity_for(chunk)) for chunk in plan.chunks)')
+    replace_once(adapters/'chunk_builder.py','continuity: ContinuityPlan = job.project.plan.continuity', 'continuity: ContinuityPlan = job.project.plan.continuity_for(job.chunk)')
+    replace_once(adapters/'resume.py','"continuity": job.project.plan.continuity.mode,','"continuity": job.project.plan.continuity_for(chunk).mode,')
+    replace_once(adapters/'chunk_builder.py','    return BuiltChunk(positive, latent, trim, dropped)', '''    if job.chunk.transition:
+        if trim != job.chunk.head_frames:
+            raise ValueError(f"Irving Part {job.chunk.index+1}: expected pinned head {job.chunk.head_frames}, got {trim}")
+        import logging
+        if trim:
+            logging.getLogger(__name__).info("[Irving_H3_Director] Part %d inherits Part %d: mode=%s, head=%d frames", job.chunk.index+1, job.chunk.index, continuity.mode, trim)
+    return BuiltChunk(positive, latent, trim, dropped)''')
+    replace_once(core/'preview.py', '"sampled_frames": chunk.sampled_frames, "head_frames": chunk.head_frames, "mode": compiled.mode, "prompt": compiled.prompt,', '"sampled_frames": chunk.sampled_frames, "head_frames": chunk.head_frames, "transition": chunk.transition, "mode": compiled.mode, "prompt": compiled.prompt,')
+    replace_once(js/'ng_story_model.js', '        seen.add(shot.id);', '''        seen.add(shot.id);
+        if (!["inherit", "none", "video", "video_audio"].includes(shot.transition ?? "inherit")) throw Error("Invalid shot transition.");''')
+    replace_once(js/'ng_story_model.js','shot.media.length || shot.spoken.length || shot.locked_fields.length','shot.media.length || shot.spoken.length || shot.locked_fields.length || (shot.transition && shot.transition !== "inherit")')
+    replace_once(js/'h3s_side.js', '    field("What happens?", h("textarea",', '''    field("Transition from previous shot", sorted(S.shots)[0]?.id === shot.id
+      ? h("span", { class: "h3s-muted" }, "First shot — no previous latent")
+      : select([["inherit", "Use project setting"], ["none", "Hard cut"], ["video", "Continue picture"], ["video_audio", "Continue picture and sound"]],
+          shot.transition || "inherit", (value) => actions.setShot(shot.id, { transition: value }), { "aria-label": "Transition from previous shot" })),
+    h("span", { class: "h3s-muted", style: {fontSize: "11px"} }, "An explicit transition enables one render part per shot in Ref2VA. Overlap is set in Settings."),
+    field("What happens?", h("textarea",''')
+    replace_once(js/'h3s_timeline.js', '${chunk.head_frames ? `, with ${chunk.head_frames} preceding frames for continuity` : ""}', '${chunk.head_frames ? `, with ${chunk.head_frames} preceding frames for continuity` : ""}${chunk.transition ? `; incoming: ${chunk.transition}` : ""}')
+    replace_once(js/'h3s_timeline.js', '${span(chunk.start_s, chunk.end_s)}`));', '${span(chunk.start_s, chunk.end_s)}${chunk.transition && chunk.head_frames ? ` · ${chunk.transition === "video_audio" ? "AV" : "V"} ${chunk.head_frames}f` : ""}`));')
+
+def namespace(root):
+    paths = [p for p in root.rglob('*') if p.is_file() and p.suffix in ('.py','.js','.mjs','.json') and '.git' not in p.parts and 'tests' not in p.parts]
+    texts={p:p.read_text(encoding='utf-8') for p in paths}
+    py='\n'.join(s for p,s in texts.items() if p.suffix=='.py')
+    ids=set(re.findall(r'\bnode_id\s*=\s*["\']([A-Za-z0-9_]+)["\']',py))
+    ids.update(re.findall(r'^[ \t]*["\']((?:MiniMaxH3)[A-Za-z0-9_]+CS)["\']\s*:',texts[root/'__init__.py'],re.M))
+    ids.update(re.findall(r'preview_schema\(\s*["\']([A-Za-z0-9_]+)["\']',py))
+    types=set(re.findall(r'io\.Custom\(["\']([A-Za-z0-9_]+)["\']\)',py))
+    known={'NGH3Director','NGContextConnector','NGContextImage','NGProjectRender','NGGuide','NGAIProvider','NGStoryboard'}
+    if not known <= ids: raise RuntimeError('Missing upstream node ids: '+str(known-ids))
+    mapping={k:PREFIX+k for k in ids|types}
+    pattern=re.compile(r'(?<![A-Za-z0-9_])(?:'+'|'.join(map(re.escape,sorted(mapping,key=len,reverse=True)))+r')(?![A-Za-z0-9_])')
+    route_paths=set(re.findall(r'\.routes\.(?:get|post|put|delete|patch|head|options)\(\s*["\'](/[^"\']+)["\']',py))
+    route_paths.update(re.findall(r'\broutes\.(?:get|post|put|delete|patch|head|options)\(\s*["\'](/[^"\']+)["\']',py))
+    if '/ng/plan' not in route_paths: raise RuntimeError('Expected preview route missing')
+    if any(not r.startswith(('/ng/','/minimax')) for r in route_paths):
+        raise RuntimeError('Unexpected route namespace; inspect before installing: '+str(route_paths))
+    route_pat=re.compile(r'(?<![\w/])/(?:ng/|minimax(?=[_/]))')
+    for p,s in texts.items():
+        s=pattern.sub(lambda m:mapping[m.group(0)],s)
+        s=route_pat.sub(lambda m:'/irving_h3'+m.group(0),s)
+        if p.suffix in ('.js','.mjs'):
+            s=re.sub(r'(app\.registerExtension\(\s*\{\s*name\s*:\s*)(["\'])([^"\']+)\2',lambda m:m[1]+m[2]+'irving.'+m[3]+m[2],s)
+            s=s.replace('"NGContext"','"Irving_NGContext"').replace("'NGContext'","'Irving_NGContext'")
+        s=s.replace('"minimax_h3_preview"','"irving_minimax_h3_preview"').replace("'minimax_h3_preview'","'irving_minimax_h3_preview'")
+        s=s.replace('"MiniMax H3/NG"','"Irving H3 Director"')
+        s=s.replace('h3-director-resume','irving-h3-director-resume')
+        if p.suffix=='.py': ast.parse(s,filename=str(p))
+        p.write_text(s,encoding='utf-8')
+    for p in root.joinpath('ng/nodes').glob('*.py'):
+        s=p.read_text(encoding='utf-8')
+        s=re.sub(r'(display_name\s*=\s*")((?:H3|NG) [^"\n]+)(")',lambda m:m[1]+'Irving '+m[2]+m[3],s)
+        ast.parse(s);p.write_text(s,encoding='utf-8')
+    metadata=root/'pyproject.toml'
+    if metadata.exists():
+        s=metadata.read_text(encoding='utf-8').replace('name = "minimaxh3-director"','name = "irving-h3-director"').replace('DisplayName = "MiniMax H3 Director"','DisplayName = "Irving_H3_Director"')
+        s=re.sub(r'^PublisherId = .*\n','',s,flags=re.M)
+        metadata.write_text(s,encoding='utf-8')
+    (root/'IRVING_BUILD.json').write_text(json.dumps({'name':'Irving_H3_Director','upstream':REV,'node_mapping':mapping,'routes':sorted(route_paths)},indent=2),encoding='utf-8')
+    return mapping
+
+def main():
+    ap=argparse.ArgumentParser();ap.add_argument('source',type=Path);ap.add_argument('destination',type=Path);a=ap.parse_args()
+    root=a.source.resolve(); dst=a.destination.resolve()
+    if dst.exists(): raise SystemExit('Destination already exists; refusing overwrite: '+str(dst))
+    if not (root/'ng/core/project.py').is_file(): raise SystemExit('Not an upstream checkout')
+    if dst==root or root in dst.parents: raise SystemExit('Destination must be outside the source')
+    shutil.copytree(root,dst,ignore=shutil.ignore_patterns('.git','__pycache__','*.pyc'))
+    try:
+        patch(dst); mapping=namespace(dst)
+        print('Patched and namespaced',len(mapping),'node/socket identifiers; output:',dst)
+    except BaseException:
+        shutil.rmtree(dst,ignore_errors=True)
+        raise
+
+if __name__=='__main__': main()
