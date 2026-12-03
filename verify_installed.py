@@ -21,3 +21,12 @@ assert pin.video_pin(22,pin.steps_for_frames(plan.chunks[2].sampled_frames)).spa
 for c in plan.chunks:
     print(f'Part {c.index+1}: sampled={c.sampled_frames}, head={c.head_frames}, transition={c.transition}')
 print('Upstream CPU planner, serialization and pin-grid checks: PASS')
+from irving_verify.ng.core.turbo_profiles import part_settings
+for mode in ('fl2va', 'ref2va'):
+    for suffix, steps in (('4step',4), ('8step_hd',8)):
+        selected=part_settings(mode,dict(turbo=True,steps=20,sampler_name='res_multistep',scheduler='beta',
+            **{'turbo_lora_'+mode:f'pika_h3_flex_turbo_{suffix}_{mode}.safetensors'}))
+        assert (selected['steps'],selected['sampler_name'],selected['scheduler'])==(steps,'euler','simple')
+assert (root/'ng/nodes/delivery_node.py').is_file()
+assert 'Irving_NGRelayDelivery' in (root/'ng/nodes/delivery_node.py').read_text(encoding='utf-8')
+print('Pika Turbo profiles and namespaced delivery source: PASS')

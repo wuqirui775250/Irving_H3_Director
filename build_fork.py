@@ -14,6 +14,21 @@ def replace_once(p, old, new):
 
 def patch(root):
     core=root/'ng/core'; adapters=root/'ng/adapters'; js=root/'js/ng'
+    shutil.copy2(HERE/'delivery.py', adapters/'delivery.py')
+    shutil.copy2(HERE/'delivery_node.py', root/'ng/nodes/delivery_node.py')
+    p = root/'ng/nodes/__init__.py'
+    p.write_text(p.read_text(encoding='utf-8') + '\nfrom .delivery_node import NODES as _DELIVERY\nNODES += _DELIVERY\n', encoding='utf-8')
+    # Fused Pika Turbo files use ordinary H3 sampling. Do not apply these
+    # profiles to the original Flex six-step adapter, which needs its own schedule.
+    p = js/'turbo_profiles.json'
+    profiles = json.loads(p.read_text(encoding='utf-8'))
+    for mode in ('fl2va', 'ref2va'):
+        for suffix, steps in (('4step', 4), ('8step_hd', 8)):
+            for lite in ('', '_lite_r32') if steps == 4 else ('',):
+                profiles[f'pika_h3_flex_turbo_{suffix}_{mode}{lite}'] = dict(
+                    steps=steps, sampler_name='euler', scheduler='simple',
+                    source='Pika-H3-Flex-Turbo-LoRA model card; not GPU verified here')
+    p.write_text(json.dumps(profiles, indent=2) + '\n', encoding='utf-8')
     replace_once(core/'shot_document.py', '        metadata(record, path)\n', '''        fields.read_choice(record, "transition", path, ("inherit", "none", "video", "video_audio"), "inherit")
         metadata(record, path)
 ''')

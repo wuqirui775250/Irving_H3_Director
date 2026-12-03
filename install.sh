@@ -21,6 +21,6 @@ fi
 python3 "$HERE/build_fork.py" "$TMP/upstream" "$TMP/Irving_H3_Director"
 python3 "$HERE/verify_installed.py" "$TMP/Irving_H3_Director"
 mkdir -p "$TMP/Irving_H3_Director/irving_build_sources"
-cp "$HERE/build_fork.py" "$HERE/mixed_plan.py" "$HERE/verify_installed.py" "$HERE/README.md" "$TMP/Irving_H3_Director/irving_build_sources/"
+cp "$HERE/build_fork.py" "$HERE/mixed_plan.py" "$HERE/delivery.py" "$HERE/delivery_node.py" "$HERE/verify_installed.py" "$HERE/README.md" "$TMP/Irving_H3_Director/irving_build_sources/"
 mv "$TMP/Irving_H3_Director" "$DEST"
 echo "Installed $DEST. Restart ComfyUI and refresh browser."
